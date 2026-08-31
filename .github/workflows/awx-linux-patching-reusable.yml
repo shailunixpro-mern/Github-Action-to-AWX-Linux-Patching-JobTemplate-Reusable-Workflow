@@ -1,0 +1,162 @@
+name: AWX Linux Patching Reusable Workflow
+
+on:
+  workflow_call:
+    inputs:
+      inventory_name:
+        description: Inventory name in AWX
+        required: true
+        type: string
+      runner_name:
+        description: GitHub runner label that executes this workflow
+        required: true
+        type: string
+      job_template_name:
+        description: AWX Job Template name passed by master workflow
+        required: true
+        type: string
+      awx_verify_ssl:
+        description: Set to true when AWX cert is trusted by runner
+        required: false
+        default: "false"
+        type: string
+    secrets:
+      awx_url:
+        description: AWX server URL or IP (for example https://10.0.0.12)
+        required: true
+      awx_username:
+        description: AWX username
+        required: true
+      awx_password:
+        description: AWX password
+        required: true
+    outputs:
+      awx_job_id:
+        description: AWX launched job id
+        value: ${{ jobs.launch-awx.outputs.awx_job_id }}
+      awx_job_status:
+        description: Final AWX job status
+        value: ${{ jobs.launch-awx.outputs.awx_job_status }}
+      awx_job_api_url:
+        description: AWX API URL for the launched job
+        value: ${{ jobs.launch-awx.outputs.awx_job_api_url }}
+      awx_job_stdout_excerpt:
+        description: AWX job stdout log excerpt for the launched job id
+        value: ${{ jobs.launch-awx.outputs.awx_job_stdout_excerpt }}
+      awx_job_stdout_truncated:
+        description: Whether stdout excerpt was truncated due to size
+        value: ${{ jobs.launch-awx.outputs.awx_job_stdout_truncated }}
+
+jobs:
+  launch-awx:
+    name: Launch Ubuntu Linux Patching Template
+    runs-on: ${{ inputs.runner_name }}
+    outputs:
+      awx_job_id: ${{ steps.collect-results.outputs.awx_job_id }}
+      awx_job_status: ${{ steps.collect-results.outputs.awx_job_status }}
+      awx_job_api_url: ${{ steps.collect-results.outputs.awx_job_api_url }}
+      awx_job_stdout_excerpt: ${{ steps.collect-results.outputs.awx_job_stdout_excerpt }}
+      awx_job_stdout_truncated: ${{ steps.collect-results.outputs.awx_job_stdout_truncated }}
+
+    steps:
+      - name: Checkout reusable workflow repository
+        uses: actions/checkout@v4
+
+      - name: Validate required inputs and secrets are not empty
+        shell: bash
+        env:
+          AWX_URL: ${{ secrets.awx_url }}
+          AWX_USERNAME: ${{ secrets.awx_username }}
+          AWX_PASSWORD: ${{ secrets.awx_password }}
+          INVENTORY_NAME: ${{ inputs.inventory_name }}
+          RUNNER_NAME: ${{ inputs.runner_name }}
+          JOB_TEMPLATE_NAME: ${{ inputs.job_template_name }}
+        run: |
+          set -euo pipefail
+
+          [ -n "${AWX_URL}" ] || { echo "::error::Secret 'awx_url' is missing or empty."; exit 1; }
+          [ -n "${AWX_USERNAME}" ] || { echo "::error::Secret 'awx_username' is missing or empty."; exit 1; }
+          [ -n "${AWX_PASSWORD}" ] || { echo "::error::Secret 'awx_password' is missing or empty."; exit 1; }
+
+          [ -n "${INVENTORY_NAME}" ] || { echo "::error::Input 'inventory_name' is missing or empty."; exit 1; }
+          [ -n "${RUNNER_NAME}" ] || { echo "::error::Input 'runner_name' is missing or empty."; exit 1; }
+          [ -n "${JOB_TEMPLATE_NAME}" ] || { echo "::error::Input 'job_template_name' is missing or empty."; exit 1; }
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Python dependencies
+        shell: bash
+        run: |
+          set -euo pipefail
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt
+
+      - name: Trigger AWX Job Template and wait for completion
+        id: run-awx
+        shell: bash
+        env:
+          AWX_URL: ${{ secrets.awx_url }}
+          AWX_USERNAME: ${{ secrets.awx_username }}
+          AWX_PASSWORD: ${{ secrets.awx_password }}
+          INVENTORY_NAME: ${{ inputs.inventory_name }}
+          RUNNER_NAME: ${{ inputs.runner_name }}
+          JOB_TEMPLATE_NAME: ${{ inputs.job_template_name }}
+          AWX_VERIFY_SSL: ${{ inputs.awx_verify_ssl }}
+        run: |
+          set -euo pipefail
+          python scripts/trigger_awx_linux_patching.py --output-json awx_job_result.json
+
+      - name: Collect AWX run outputs for master workflow
+        id: collect-results
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [ ! -f awx_job_result.json ]; then
+            echo "::error::Result file awx_job_result.json was not created."
+            exit 1
+          fi
+
+          python - <<'PY'
+          import json
+          import os
+          import uuid
+
+          with open('awx_job_result.json', 'r', encoding='utf-8') as file_handle:
+            data = json.load(file_handle)
+
+          out_file = os.environ['GITHUB_OUTPUT']
+          log_excerpt = data.get('awx_job_stdout_excerpt', '')
+          delimiter = f"LOG_EOF_{uuid.uuid4().hex}"
+
+          with open(out_file, 'a', encoding='utf-8') as output:
+            output.write(f"awx_job_id={data.get('job_id', '')}\n")
+            output.write(f"awx_job_status={data.get('job_status', '')}\n")
+            output.write(f"awx_job_api_url={data.get('awx_job_api_url', '')}\n")
+            output.write(f"awx_job_stdout_truncated={str(data.get('awx_job_stdout_truncated', False)).lower()}\n")
+            output.write(f"awx_job_stdout_excerpt<<{delimiter}\n")
+            output.write(log_excerpt)
+            if not log_excerpt.endswith('\n'):
+              output.write('\n')
+            output.write(f"{delimiter}\n")
+          PY
+
+      - name: Upload AWX stdout log artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: awx-job-${{ steps.collect-results.outputs.awx_job_id }}-stdout
+          path: awx_job_*_stdout.log
+          if-no-files-found: ignore
+
+      - name: Print AWX result summary
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "AWX reusable workflow result:"
+          cat awx_job_result.json
