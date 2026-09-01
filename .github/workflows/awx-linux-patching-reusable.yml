@@ -61,6 +61,9 @@ jobs:
     steps:
       - name: Checkout reusable workflow repository
         uses: actions/checkout@v4
+        with:
+          repository: shailunixpro-mern/Github-Action-to-AWX-Linux-Patching-JobTemplate-Reusable-Workflow
+          ref: main
 
       - name: Validate required inputs and secrets are not empty
         shell: bash
@@ -118,7 +121,16 @@ jobs:
 
           if [ ! -f awx_job_result.json ]; then
             echo "::error::Result file awx_job_result.json was not created."
-            exit 1
+            echo "awx_job_id=" >> "$GITHUB_OUTPUT"
+            echo "awx_job_status=error" >> "$GITHUB_OUTPUT"
+            echo "awx_job_api_url=" >> "$GITHUB_OUTPUT"
+            echo "awx_job_stdout_truncated=false" >> "$GITHUB_OUTPUT"
+            {
+              echo "awx_job_stdout_excerpt<<EOF"
+              echo ""
+              echo "EOF"
+            } >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
           python - <<'PY'
@@ -159,4 +171,8 @@ jobs:
         run: |
           set -euo pipefail
           echo "AWX reusable workflow result:"
-          cat awx_job_result.json
+          if [ -f awx_job_result.json ]; then
+            cat awx_job_result.json
+          else
+            echo "awx_job_result.json not found"
+          fi
